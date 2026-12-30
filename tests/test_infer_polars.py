@@ -14,7 +14,7 @@ def test_simple_schema():
         active: bool
 
     schema = to_polars_schema(User)
-    assert schema == {"id": pl.Int64(), "name": pl.String(), "active": pl.Boolean()}
+    assert schema == {"id": pl.Int64(), "name": pl.Utf8(), "active": pl.Boolean()}
 
 
 def test_nested_schema():
@@ -34,7 +34,7 @@ def test_nested_schema():
     schema = to_polars_schema(Customer)
     assert isinstance(schema["address"], pl.Struct)
     assert schema["address"].fields == [
-        pl.Field("street", pl.String),
+        pl.Field("street", pl.Utf8),
         pl.Field("zip", pl.Int64),
     ]
 
@@ -44,7 +44,7 @@ def test_list_field():
         tags: List[str]
 
     schema = to_polars_schema(TagSet)
-    assert schema["tags"] == pl.List(pl.String())
+    assert schema["tags"] == pl.List(pl.Utf8())
 
 
 def test_mixed_union_fallback():
@@ -123,7 +123,7 @@ def test_alias_and_default_fields():
 
     schema = to_polars_schema(Model)
     assert schema["id"] == pl.Int64()
-    assert schema["name"] == pl.String()
+    assert schema["name"] == pl.Utf8()
 
 
 def test_dict_field_fallback():

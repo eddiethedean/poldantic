@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Generated models validate parameterized decimal, datetime, enum and categorical columns, including nested fields.
+- Decimal inference reads context-local settings at conversion time. Bare Polars decimal columns use the configured validation limits.
+- Generated models preserve private and reserved column names through validation, serialization and schema conversion.
+- Polars 0.20.0 works with the shared UTF-8 string dtype. CI now tests the minimum supported Polars and Pydantic versions together.
+
 ## [0.3.0] - 2025-10-21
 
 ### Added

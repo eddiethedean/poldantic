@@ -54,8 +54,7 @@ def test_primitive_mappings():
     sch = to_polars_schema(Model)
     assert sch["i"] == pl.Int64
     assert sch["f"] == pl.Float64
-    # Normalize to pl.String across versions
-    assert sch["s"] == pl.String
+    assert sch["s"] == pl.Utf8
     assert sch["b"] == pl.Boolean
     assert sch["bin"] == pl.Binary
     assert sch["d"] == pl.Date
@@ -67,17 +66,17 @@ def test_primitive_mappings():
 
 def test_optional_and_annotated_stripped():
     sch = to_polars_schema(Model)
-    assert sch["opt"] == pl.String  # Optional[str] strips to underlying dtype
+    assert sch["opt"] == pl.Utf8  # Optional[str] strips to underlying dtype
     assert sch["ann"] == pl.Int64  # Annotated[int, ...] strips to int
 
 
 def test_enum_mapping_prefers_pl_enum_when_available():
     sch = to_polars_schema(Model)
     if hasattr(pl, "Enum"):
-        # String-valued enum -> pl.Enum([...]) or fallback pl.String
-        assert (str(sch["enum_val"]).startswith("Enum(")) or (sch["enum_val"] == pl.String)
+        # String-valued enum -> pl.Enum([...]) or fallback pl.Utf8
+        assert (str(sch["enum_val"]).startswith("Enum(")) or (sch["enum_val"] == pl.Utf8)
     else:
-        assert sch["enum_val"] == pl.String
+        assert sch["enum_val"] == pl.Utf8
 
 
 def test_container_and_tuple_behavior():
@@ -86,7 +85,7 @@ def test_container_and_tuple_behavior():
     assert sch["lst_int"].inner == pl.Int64
 
     assert isinstance(sch["set_str"], pl.List)
-    assert sch["set_str"].inner == pl.String
+    assert sch["set_str"].inner == pl.Utf8
 
     # Homogenous tuples -> List
     assert isinstance(sch["tup_homo"], pl.List)
@@ -94,7 +93,7 @@ def test_container_and_tuple_behavior():
 
     # Tuple[T, ...] -> List[T]
     assert isinstance(sch["tup_ellipsis"], pl.List)
-    assert sch["tup_ellipsis"].inner == pl.String
+    assert sch["tup_ellipsis"].inner == pl.Utf8
 
     # Heterogeneous tuples -> Object
     assert sch["tup_hetero"] == pl.Object()

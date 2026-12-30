@@ -16,7 +16,10 @@ from decimal import Decimal as _Decimal
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 import polars as pl
-from pydantic import BaseModel, create_model
+from pydantic import AfterValidator, BaseModel, Field, create_model
+from typing_extensions import Annotated
+
+from ._model import _PolarsModel
 
 __all__ = ["to_pydantic_model", "Settings", "settings", "get_settings", "set_settings"]
 
@@ -105,96 +108,52 @@ settings = _SettingsProxy()
 # ------------------------- Helpers -------------------------
 
 
-def _as_instance(dtype: Any) -> Any:
-    """
-    Normalize a Polars dtype to an *instance* so isinstance checks work uniformly.
-    Leaves pl.List/pl.Struct intact.
-    """
-    if isinstance(dtype, (pl.List, pl.Struct)):
-        return dtype
-
-    # Known primitive classes are callable to produce instances; call defensively.
-    try:
-        known = {
-            pl.Int8,
-            pl.Int16,
-            pl.Int32,
-            pl.Int64,
-            pl.UInt8,
-            pl.UInt16,
-            pl.UInt32,
-            pl.UInt64,
-            pl.Float32,
-            pl.Float64,
-            getattr(pl, "Utf8", None),
-            getattr(pl, "String", None),
-            pl.Boolean,
-            pl.Binary,
-            pl.Date,
-            pl.Datetime,
-            pl.Time,
-            pl.Duration,
-        }
-        known = {k for k in known if k is not None}
-        if dtype in known:
-            return dtype()
-    except Exception:
-        pass
-    return dtype
-
-
-def _decimal_instance() -> Any:
-    s = get_settings()
-    try:
-        return pl.Decimal(s.decimal_precision, s.decimal_scale)
-    except Exception:
-        return None
-
-
-# ------------------------- Core mapping -------------------------
-
-
-def _get_duration_type() -> type:
-    """Get Duration type mapping based on current settings."""
-    return _dt.timedelta if get_settings().durations_as_timedelta else int
-
-
+# Use dtype classes as keys so parameters such as time zone do not affect lookup.
 _POLARS_TO_PYTHON: Dict[Any, Type[Any]] = {
-    pl.Int8(): int,
-    pl.Int16(): int,
-    pl.Int32(): int,
-    pl.Int64(): int,
-    pl.UInt8(): int,
-    pl.UInt16(): int,
-    pl.UInt32(): int,
-    pl.UInt64(): int,
-    pl.Float32(): float,
-    pl.Float64(): float,
-    (getattr(pl, "Utf8", pl.String))(): str,
-    pl.String(): str,
-    pl.Boolean(): bool,
-    pl.Binary(): bytes,
-    pl.Date(): _dt.date,
-    pl.Datetime(): _dt.datetime,
-    pl.Time(): _dt.time,
+    pl.Int8: int,
+    pl.Int16: int,
+    pl.Int32: int,
+    pl.Int64: int,
+    pl.UInt8: int,
+    pl.UInt16: int,
+    pl.UInt32: int,
+    pl.UInt64: int,
+    pl.Float32: float,
+    pl.Float64: float,
+    pl.Utf8: str,
+    pl.Boolean: bool,
+    pl.Binary: bytes,
+    pl.Date: _dt.date,
+    pl.Datetime: _dt.datetime,
+    pl.Time: _dt.time,
+    pl.Decimal: _Decimal,
 }
 
-# Decimal (if available)
-_dec = _decimal_instance()
-if _dec is not None:
-    _POLARS_TO_PYTHON[_dec] = _Decimal
 
-# Categorical/Enum (map to str for Pydantic)
-if hasattr(pl, "Categorical"):
-    try:
-        _POLARS_TO_PYTHON[pl.Categorical()] = str
-    except Exception:
-        pass
-if hasattr(pl, "Enum"):
-    try:
-        _POLARS_TO_PYTHON[pl.Enum([])] = str
-    except Exception:
-        pass
+def _build_model(
+    model_name: str,
+    schema: Dict[str, Any],
+    model_cache: Dict[Any, Type[BaseModel]],
+    force_optional: bool,
+) -> Type[BaseModel]:
+    fields: Dict[str, Tuple[Any, Any]] = {}
+    for name, dtype in schema.items():
+        annotation = _resolve_dtype(dtype, model_name, model_cache, force_optional)
+        default: Any = ...
+        if force_optional:
+            annotation = Optional[annotation]
+            default = None
+
+        # Private names disappear in Pydantic. Other names can shadow model methods
+        # or be interpreted as create_model options. Reserve all real columns first.
+        key = name
+        if name.startswith("_") or hasattr(_PolarsModel, name):
+            key = f"column_{len(fields)}"
+            while key in schema or key in fields:
+                key += "_"
+            default = Field(default, alias=name)
+        fields[key] = (annotation, default)
+    return create_model(model_name, __base__=_PolarsModel, **fields)
 
 
 # ------------------------- Resolution -------------------------
@@ -209,35 +168,54 @@ def _iter_struct_fields(sf: pl.Struct):
             yield f.name, f.dtype
 
 
+def _decimal_annotation(precision: int, scale: int) -> Any:
+    def validate(value: _Decimal) -> _Decimal:
+        # Decimal.normalize() rounds to the active context, which may have fewer
+        # significant digits than the column. Inspect the exact coefficient.
+        _, digits, exponent = value.as_tuple()
+        if not isinstance(exponent, int):
+            raise ValueError("Expected a finite decimal")
+        if value.is_zero():
+            return value
+        if len(digits) + exponent > precision - scale:
+            raise ValueError(f"Expected at most {precision - scale} integer digits")
+        excess = -exponent - scale
+        if excess > 0 and any(digits[-excess:]):
+            raise ValueError(f"Expected at most {scale} decimal places")
+        return value
+
+    return Annotated[_Decimal, AfterValidator(validate)]
+
+
 def _resolve_dtype(
     dtype: Any,
     model_name: str,
     model_cache: Dict[Any, Type[BaseModel]],
     force_optional: bool,
 ) -> Any:
-    dtype = _as_instance(dtype)
-
     if isinstance(dtype, pl.List):
         inner = _resolve_dtype(dtype.inner, model_name, model_cache, force_optional)
-        return List[inner]
+        return List[Optional[inner]] if force_optional else List[inner]
 
     if isinstance(dtype, pl.Struct):
-        # Build a stable, representation-free cache key
-        key = ("Struct", tuple((n, type(dt), str(dt)) for n, dt in _iter_struct_fields(dtype)))
+        struct = dict(_iter_struct_fields(dtype))
+        key = tuple(struct.items())
         if key not in model_cache:
-            fields: Dict[str, Tuple[Any, Any]] = {}
-            for fname, fdtype in _iter_struct_fields(dtype):
-                f_type = _resolve_dtype(fdtype, model_name, model_cache, force_optional)
-                fields[fname] = (Optional[f_type], None) if force_optional else (f_type, ...)
-            model_cache[key] = create_model(f"{model_name}Struct", **fields)
+            model_cache[key] = _build_model(
+                f"{model_name}Struct", struct, model_cache, force_optional
+            )
         return model_cache[key]
 
-    # Handle Duration dynamically based on settings
-    if isinstance(dtype, pl.Duration):
-        return _get_duration_type()
-
-    # Primitive/fallback
-    return _POLARS_TO_PYTHON.get(dtype, Any)
+    base = dtype if isinstance(dtype, type) else type(dtype)
+    if base is pl.Duration:
+        return _dt.timedelta if get_settings().durations_as_timedelta else int
+    if base in (pl.Enum, pl.Categorical):
+        return str if get_settings().treat_enum_as_str else Any
+    if dtype is pl.Decimal:
+        # A bare dtype has no parameters, so use the current context's defaults.
+        config = get_settings()
+        return _decimal_annotation(config.decimal_precision, config.decimal_scale)
+    return _POLARS_TO_PYTHON.get(base, Any)
 
 
 # ------------------------- Public API -------------------------
@@ -275,8 +253,10 @@ def to_pydantic_model(
 
     Notes
     -----
-    - `pl.List(inner)` maps to `list[inner_type]`.
+    - List elements are nullable when `force_optional=True`, including nested lists.
     - `pl.Struct([...])` maps to a nested Pydantic model.
+    - Columns that conflict with Pydantic use aliases. Dumps use the original
+      column names by default, including inside structs.
     - Unsupported or ambiguous dtypes map to `typing.Any`.
     - Reuses nested model definitions via an internal cache for repeated
       struct shapes.
@@ -286,18 +266,11 @@ def to_pydantic_model(
     >>> import polars as pl
     >>> schema = {
     ...     'id': pl.Int64,
-    ...     'name': pl.String,
-    ...     'tags': pl.List(pl.String())
+    ...     'name': pl.Utf8,
+    ...     'tags': pl.List(pl.Utf8())
     ... }
     >>> Model = to_pydantic_model(schema, model_name="UserModel")
     >>> Model(id=1, name="Alice", tags=["x", "y"])
     UserModel(id=1, name='Alice', tags=['x', 'y'])
     """
-    model_cache: Dict[Any, Type[BaseModel]] = {}
-    fields: Dict[str, Tuple[Any, Any]] = {}
-
-    for name, dtype in schema.items():
-        py_type = _resolve_dtype(dtype, model_name, model_cache, force_optional)
-        fields[name] = (Optional[py_type], None) if force_optional else (py_type, ...)
-
-    return create_model(model_name, **fields)
+    return _build_model(model_name, schema, {}, force_optional)
