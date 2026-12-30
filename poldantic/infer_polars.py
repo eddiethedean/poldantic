@@ -262,6 +262,27 @@ def _model_fields(
     return fields
 
 
+def _compiled_model_ref(owner: Type[BaseModel], name: str) -> Optional[Type[BaseModel]]:
+    """Recover a local class when Python 3.9/3.10 keeps a string in list["Child"]."""
+    pending = [owner.__pydantic_core_schema__]
+    seen = set()
+    matches = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            cls = node.get("cls")
+            if node.get("type") == "model" and isinstance(cls, type) and cls.__name__ == name:
+                matches.add(cls)
+            pending.extend(node.values())
+        elif isinstance(node, (tuple, list)):
+            pending.extend(node)
+    # Two different nested classes may share a name. Never guess between them.
+    return matches.pop() if len(matches) == 1 else None
+
+
 def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, strict: bool) -> _DType:
     with conversion_context("Could not infer Polars dtype", path, annotation):
         tp, _ = _optional_inner(_strip_annotated(annotation))
@@ -272,7 +293,10 @@ def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, stric
             chain = " -> ".join(cls.__name__ for cls in stack)
             raise RecursiveModelError(f"Recursive generic model detected in {chain}", path, tp)
         if isinstance(tp, str):
-            raise InvalidSchemaError("Unresolved string annotation", path, tp)
+            target = _compiled_model_ref(stack[-1], tp) if stack else None
+            if target is None:
+                raise InvalidSchemaError("Unresolved string annotation", path, tp)
+            tp = target
         if isinstance(tp, ForwardRef):
             # Pydantic 2.0 may retain an evaluated ForwardRef after model_rebuild().
             resolved = getattr(tp, "__forward_value__", None)
