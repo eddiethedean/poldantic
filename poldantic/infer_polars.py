@@ -15,7 +15,8 @@ import types as _types  # for the `|` style unions in 3.10+
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Set, Tuple, Type, Union, get_args, get_origin
+from typing import Any, Dict, ForwardRef, Optional, Tuple, Type, Union, get_args, get_origin
+from uuid import UUID
 
 try:
     from typing import Annotated  # Python 3.9+
@@ -24,8 +25,25 @@ except ImportError:
 
 import polars as pl
 from pydantic import BaseModel
+from typing_extensions import Self
 
 from ._model import column_name
+from .exceptions import (
+    InvalidSchemaError,
+    RecursiveModelError,
+    UnsupportedTypeError,
+    conversion_context,
+    field_path,
+)
+
+# Generic models can carry Pydantic's internal cycle marker instead of a model
+# class. Keep ordinary conversions independent of this private import.
+try:
+    from pydantic._internal._forward_ref import PydanticRecursiveRef
+except ImportError:
+    _RECURSIVE_REFS: Tuple[type, ...] = ()
+else:
+    _RECURSIVE_REFS = (PydanticRecursiveRef,)
 
 # UnionType is only available in Python 3.10+
 if sys.version_info >= (3, 10):
@@ -127,16 +145,9 @@ settings = _SettingsProxy()
 # ------------------------- Primitives -------------------------
 
 
-def _decimal_dtype() -> pl.DataType:
-    s = get_settings()
-    try:
-        return pl.Decimal(s.decimal_precision, s.decimal_scale)
-    except Exception:
-        # Older Polars or environments without Decimal support
-        return pl.Object()
+_DType = Union[Type[pl.DataType], pl.DataType]
 
-
-_PRIMITIVE_POLARS_TYPES: Dict[Type[Any], pl.DataType] = {
+_PRIMITIVE_POLARS_TYPES: Dict[Type[Any], _DType] = {
     int: pl.Int64,
     float: pl.Float64,
     str: pl.Utf8,
@@ -147,21 +158,6 @@ _PRIMITIVE_POLARS_TYPES: Dict[Type[Any], pl.DataType] = {
     _dt.time: pl.Time,
     _dt.timedelta: pl.Duration,
 }
-
-# UUID type (if available)
-_UUID_TYPE = None
-try:
-    import uuid
-
-    _UUID_TYPE = uuid.UUID
-except Exception:
-    pass
-
-
-def _get_uuid_dtype() -> pl.DataType:
-    """Get UUID dtype based on current settings."""
-    return pl.Utf8 if get_settings().uuid_as_string else pl.Object()
-
 
 # ------------------------- Helpers -------------------------
 
@@ -185,89 +181,105 @@ def _optional_inner(tp: Any) -> Tuple[Any, bool]:
     return tp, False
 
 
-def _enum_dtype(et: type[enum.Enum]) -> pl.DataType:
+def _enum_dtype(et: type[enum.Enum]) -> _DType:
     # Prefer pl.Enum for string-valued enums when available and enabled.
     s = get_settings()
     if not s.use_pl_enum_for_string_enums or not hasattr(pl, "Enum"):
         return pl.Utf8
     values = [e.value for e in et]
     if all(isinstance(v, str) for v in values):
-        try:
-            return pl.Enum(values)  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        return pl.Enum(values)
     return pl.Utf8
 
 
 # ------------------------- Inference -------------------------
 
 
-def infer_polars_dtype(field_type: Any) -> pl.DataType:
-    """
-    Infer a Polars dtype from a Python/typing/Pydantic annotation.
-    """
-    field_type = _strip_annotated(field_type)
-    field_type, _ = _optional_inner(field_type)
-    field_type = _strip_annotated(field_type)
-
-    # Read context-local settings at inference time.
-    if field_type is Decimal:
-        return _decimal_dtype()
-    if _UUID_TYPE is not None and field_type is _UUID_TYPE:
-        return _get_uuid_dtype()
-
-    # Direct primitive map
-    if field_type in _PRIMITIVE_POLARS_TYPES:
-        return _PRIMITIVE_POLARS_TYPES[field_type]
-
-    # Pydantic models -> Struct
-    if isinstance(field_type, type):
-        if issubclass(field_type, enum.Enum):
-            return _enum_dtype(field_type)
-        if issubclass(field_type, BaseModel):
-            return infer_polars_schema(field_type)
-
-    origin = get_origin(field_type)
-    args = get_args(field_type)
-
-    # list/set -> pl.List(inner)
-    if origin in (list, List, set, Set):
-        inner = args[0] if args else Any
-        inner = _strip_annotated(inner)
-        inner, _ = _optional_inner(inner)
-        return pl.List(infer_polars_dtype(inner))
-
-    # tuple handling
-    if origin in (tuple, Tuple):
-        if len(args) == 2 and args[1] is Ellipsis:
-            # Tuple[T, ...]
-            return pl.List(infer_polars_dtype(_strip_annotated(args[0])))
-        if len(args) > 0 and len(set(args)) == 1:
-            # Tuple[T, T, ...] homogeneous -> List[T]
-            return pl.List(infer_polars_dtype(_strip_annotated(args[0])))
-        # Heterogeneous tuples
-        return pl.Object()
-
-    # dict -> Object (arbitrary keys)
-    if origin in (dict, Dict):
-        return pl.Object()
-
-    # Non-optional unions (e.g., Union[int, str]) -> Object
-    if origin in _UNION_TYPES:
-        return pl.Object()
-
-    # Unknown -> Object
-    return pl.Object()
+_ModelStack = Tuple[Type[BaseModel], ...]
 
 
-def infer_polars_schema(model: Type[BaseModel]) -> pl.Struct:
-    """
-    Build a pl.Struct dtype for a (nested) Pydantic model.
-    """
-    return pl.Struct([pl.Field(name, dtype) for name, dtype in to_polars_schema(model).items()])
+def _check_model(model: Type[BaseModel]) -> None:
+    if not isinstance(model, type) or not issubclass(model, BaseModel) or model is BaseModel:
+        raise InvalidSchemaError("Expected a Pydantic BaseModel subclass")
 
 
-def to_polars_schema(model: Type[BaseModel]) -> Dict[str, pl.DataType]:
+def _model_fields(
+    model: Type[BaseModel], path: Optional[str], stack: _ModelStack, strict: bool
+) -> Dict[str, _DType]:
+    # Keep only active ancestors. Sibling fields can reuse the same model.
+    if model in stack:
+        cycle = stack[stack.index(model) :] + (model,)
+        chain = " -> ".join(cls.__name__ for cls in cycle)
+        raise RecursiveModelError(f"Recursive model detected: {chain}", path, model)
+    stack = stack + (model,)
+    fields = {}
+    for key, field in model.model_fields.items():
+        name = column_name(model, key)
+        fields[name] = _infer_dtype(field.annotation, field_path(path, name), stack, strict)
+    return fields
+
+
+def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, strict: bool) -> _DType:
+    with conversion_context("Could not infer Polars dtype", path, annotation):
+        tp, _ = _optional_inner(_strip_annotated(annotation))
+        tp = _strip_annotated(tp)
+        if tp is Self and stack:
+            tp = stack[-1]
+        if isinstance(tp, _RECURSIVE_REFS):
+            chain = " -> ".join(cls.__name__ for cls in stack)
+            raise RecursiveModelError(f"Recursive generic model detected in {chain}", path, tp)
+        if isinstance(tp, ForwardRef):
+            # Pydantic 2.0 may retain an evaluated ForwardRef after model_rebuild().
+            resolved = getattr(tp, "__forward_value__", None)
+            if resolved is None:
+                raise InvalidSchemaError(
+                    "Unresolved annotation. Call model_rebuild() first", path, tp
+                )
+            return _infer_dtype(resolved, path, stack, strict)
+
+        if tp is Decimal:
+            config = get_settings()
+            return pl.Decimal(config.decimal_precision, config.decimal_scale)
+        if tp is UUID:
+            return pl.Utf8 if get_settings().uuid_as_string else pl.Object
+        if isinstance(tp, type):
+            if tp in _PRIMITIVE_POLARS_TYPES:
+                return _PRIMITIVE_POLARS_TYPES[tp]
+            if issubclass(tp, enum.Enum):
+                return _enum_dtype(tp)
+            if issubclass(tp, BaseModel):
+                fields = _model_fields(tp, path, stack, strict)
+                # Polars supports Object columns but not Object inside a container.
+                if any(dtype is pl.Object for dtype in fields.values()):
+                    return pl.Object
+                return pl.Struct([pl.Field(name, dtype) for name, dtype in fields.items()])
+
+        origin, args = get_origin(tp), get_args(tp)
+        if origin in (list, set) or (
+            origin is tuple
+            and args
+            and ((len(args) == 2 and args[1] is Ellipsis) or all(arg == args[0] for arg in args))
+        ):
+            inner = _infer_dtype(args[0] if args else Any, f"{path or ''}[]", stack, strict)
+            return pl.Object if inner is pl.Object else pl.List(inner)
+
+        if strict:
+            raise UnsupportedTypeError(tp, path)
+        return pl.Object
+
+
+def infer_polars_dtype(field_type: Any, *, strict: bool = False) -> _DType:
+    """Infer one dtype. Unsupported leaves promote the entire column to Object."""
+    return _infer_dtype(field_type, None, (), strict)
+
+
+def infer_polars_schema(model: Type[BaseModel], *, strict: bool = False) -> _DType:
+    """Infer a nested Struct, or Object if any field requires an Object fallback."""
+    _check_model(model)
+    return infer_polars_dtype(model, strict=strict)
+
+
+def to_polars_schema(model: Type[BaseModel], *, strict: bool = False) -> Dict[str, _DType]:
     """
     Infer a flat Polars schema dictionary from a Pydantic model.
 
@@ -280,6 +292,9 @@ def to_polars_schema(model: Type[BaseModel]) -> Dict[str, pl.DataType]:
     ----------
     model : Type[pydantic.BaseModel]
         A Pydantic model class (not an instance) to inspect.
+    strict : bool, default=False
+        Raise UnsupportedTypeError instead of falling back to an Object column.
+        Recursive models raise RecursiveModelError in either mode.
 
     Returns
     -------
@@ -293,7 +308,7 @@ def to_polars_schema(model: Type[BaseModel]) -> Dict[str, pl.DataType]:
     - Container types (list, set, tuple) map to `pl.List(inner_dtype)` if
       homogeneous, otherwise fall back to `pl.Object()`.
     - Ambiguous unions (e.g., Union[int, str]) fall back to `pl.Object()`.
-    - `Enum` subclasses map to `pl.String()`.
+    - Object fallbacks propagate to the outermost column, leaving sibling columns typed.
 
     Examples
     --------
@@ -307,7 +322,6 @@ def to_polars_schema(model: Type[BaseModel]) -> Dict[str, pl.DataType]:
     >>> to_polars_schema(User)
     {'id': pl.Int64, 'name': pl.String, 'tags': pl.List(pl.String)}
     """
-    return {
-        column_name(model, name): infer_polars_dtype(fld.annotation)
-        for name, fld in model.model_fields.items()
-    }
+    _check_model(model)
+    with conversion_context("Could not inspect Pydantic model", None, model):
+        return _model_fields(model, None, (), strict)

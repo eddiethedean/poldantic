@@ -19,7 +19,7 @@ Poldantic bridges the world of **data validation** (Pydantic) and **blazing-fast
 - 🔒 **Thread-safe settings** — context-aware configuration using `contextvars` for concurrent environments
 - 🛡️ **Custom exceptions** — clear error messages for conversion failures and type mismatches
 - 🛠 **Sensible fallbacks** — ambiguous types like `Union[int, str]` map to `pl.Object()`
-- 🧪 **Thoroughly tested** — 47+ tests covering primitives, containers, structs, enums, and round-trip inference
+- 🧪 **Thoroughly tested** — 90+ tests covering primitives, containers, structs, enums, and round-trip inference
 - 📦 **Minimal dependencies** — Pydantic v2+, Polars ≥ 0.20, Python 3.8+ — production‑ready
 - 🎯 **Type-safe** — full mypy coverage with strict type checking
 
@@ -238,24 +238,66 @@ Poldantic checks their precision and scale.
 
 ---
 
-## 🛡️ Error Handling
+## Nested fallbacks and strict conversion
 
-Poldantic provides custom exceptions for better error messages:
+Polars cannot store an `Object` inside a list or struct. If a nested field needs
+an `Object` fallback, Poldantic uses `pl.Object` for the entire top-level column.
+Other columns keep their inferred types. When a list mixes Python types, pass
+columns to Polars so it preserves the values without first inferring a common
+element type from the rows.
 
 ```python
-from poldantic import (
-    PoldanticError,           # Base exception
-    SchemaConversionError,    # Schema conversion failures
-    UnsupportedTypeError,     # Unsupported type encountered
-    InvalidSchemaError,       # Invalid schema provided
+from typing import List, Union
+
+import polars as pl
+from pydantic import BaseModel
+from poldantic import UnsupportedTypeError, to_polars_schema
+
+class Item(BaseModel):
+    value: Union[int, str]
+
+class Order(BaseModel):
+    id: int
+    items: List[Item]
+
+schema = to_polars_schema(Order)
+assert schema == {"id": pl.Int64, "items": pl.Object}
+frame = pl.DataFrame(
+    {"id": [1], "items": [[{"value": 5}, {"value": "blue"}]]},
+    schema=schema,
 )
 
 try:
-    schema = to_polars_schema(MyModel)
-except SchemaConversionError as e:
-    print(f"Conversion failed: {e}")
-    print(f"Field: {e.field_name}, Type: {e.field_type}")
+    to_polars_schema(Order, strict=True)
+except UnsupportedTypeError as error:
+    assert error.field_name == "items[].value"
 ```
+
+In the reverse direction, `to_pydantic_model()` keeps supported list and struct
+types and uses `Any` for unmapped dtypes. A whole `Object` column has no inner
+schema to reconstruct. Pass `strict=True` to either converter to reject unsupported
+types. This option applies to schema conversion only. The existing
+`force_optional` option controls nullability.
+
+## 🛡️ Error handling
+
+Catch `SchemaConversionError` for conversion failures in either direction.
+It inherits from `PoldanticError`. Its `field_name` gives the path when available,
+using dots for nested fields and `[]` for list elements. Its `field_type` identifies
+the offending annotation or dtype. Underlying library errors are chained as
+`__cause__`.
+
+| Exception | When it occurs |
+| --- | --- |
+| `InvalidSchemaError` | An invalid model, unresolved annotation, malformed dtype, or duplicate struct field prevents conversion. |
+| `UnsupportedTypeError` | Strict conversion encounters a type that would require a fallback. |
+| `RecursiveModelError` | Expanding a nested model would revisit a model already on the current path. |
+
+For example, `children: List["Node"]` on `Node` raises `RecursiveModelError` at
+`children[]` in both modes. Reusing a model for separate fields is supported.
+If a forward reference is unresolved, define the referenced class and call
+`model_rebuild()` before conversion. Invalid row data still raises Pydantic's
+`ValidationError` when the generated model validates it.
 
 ---
 

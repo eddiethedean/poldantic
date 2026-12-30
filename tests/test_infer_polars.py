@@ -91,7 +91,7 @@ def test_list_of_unions():
         payload: List[Union[int, str]]
 
     schema = to_polars_schema(Item)
-    assert schema["payload"] == pl.List(pl.Object())
+    assert schema["payload"] == pl.Object()
 
 
 def test_deeply_nested_list_of_structs():
