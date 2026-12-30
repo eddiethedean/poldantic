@@ -230,6 +230,10 @@ Python's decimal context and ignores insignificant trailing zeros.
 A parameterized dtype such as `pl.Decimal(10, 2)`
 maps to Python `Decimal` without applying the default limits.
 
+For exact decimal input in JSON, send decimal values as strings, for example
+`{"amount": "123.45"}`. Pydantic can round unquoted JSON numbers before
+Poldantic checks their precision and scale.
+
 > **Thread Safety:** Settings use `contextvars` for safe concurrent access. Each context (thread/async task) can have its own settings without interference.
 
 ---
