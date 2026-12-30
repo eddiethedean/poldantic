@@ -9,6 +9,7 @@ This module provides bidirectional conversion between Pydantic and Polars:
 from .exceptions import (
     InvalidSchemaError,
     PoldanticError,
+    RecursiveModelError,
     SchemaConversionError,
     UnsupportedTypeError,
 )
@@ -19,8 +20,9 @@ __all__ = [
     "to_polars_schema",
     "to_pydantic_model",
     "PoldanticError",
+    "RecursiveModelError",
     "SchemaConversionError",
     "UnsupportedTypeError",
     "InvalidSchemaError",
 ]
-__version__ = "0.3.2"
+__version__ = "0.4.0"

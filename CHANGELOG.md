@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- Both converters accept `strict=True` to report unsupported types with the path of the affected field.
+- Recursive model expansion raises `RecursiveModelError` with the model cycle and field path.
+
+### Changed
+- Invalid schemas raise `InvalidSchemaError`, now a subclass of `SchemaConversionError`. Conversion failures retain their original cause.
+- A nested `Object` fallback now promotes the affected top-level column to `pl.Object` because Polars cannot materialize nested objects.
+
+### Fixed
+- Polymorphic `BaseModel` and `SerializeAsAny` fields preserve subclass data.
+- Rebuilt forward references in built-in containers participate in cycle detection on Pydantic 2.0.
+- Both converters reject invalid decimal precision and scale before constructing a schema or model.
+
+## [0.3.2] - 2026-12-30
+
 ### Fixed
 - Generated models validate parameterized decimal, datetime, enum and categorical columns, including nested fields.
 - Decimal inference reads context-local settings at conversion time. Bare Polars decimal columns use the configured validation limits.
@@ -87,7 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Previous releases
 See git history for changes in versions 0.2.2 and earlier.
 
-[Unreleased]: https://github.com/eddiethedean/poldantic/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/eddiethedean/poldantic/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/eddiethedean/poldantic/compare/v0.3.2...v0.4.0
+[0.3.2]: https://github.com/eddiethedean/poldantic/compare/v0.3.0...v0.3.2
 [0.3.0]: https://github.com/eddiethedean/poldantic/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/eddiethedean/poldantic/releases/tag/v0.2.2
 

@@ -13,13 +13,15 @@ import sys
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal as _Decimal
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Type, Union
 
 import polars as pl
 from pydantic import AfterValidator, BaseModel, Field, create_model
 from typing_extensions import Annotated
 
+from ._decimal import validate_decimal
 from ._model import _PolarsModel
+from .exceptions import InvalidSchemaError, UnsupportedTypeError, conversion_context, field_path
 
 __all__ = ["to_pydantic_model", "Settings", "settings", "get_settings", "set_settings"]
 
@@ -130,42 +132,21 @@ _POLARS_TO_PYTHON: Dict[Any, Type[Any]] = {
 }
 
 
-def _build_model(
-    model_name: str,
-    schema: Dict[str, Any],
-    model_cache: Dict[Any, Type[BaseModel]],
-    force_optional: bool,
-) -> Type[BaseModel]:
-    fields: Dict[str, Tuple[Any, Any]] = {}
-    for name, dtype in schema.items():
-        annotation = _resolve_dtype(dtype, model_name, model_cache, force_optional)
-        default: Any = ...
-        if force_optional:
-            annotation = Optional[annotation]
-            default = None
-
-        # Private names disappear in Pydantic. Other names can shadow model methods
-        # or be interpreted as create_model options. Reserve all real columns first.
-        key = name
-        if name.startswith("_") or hasattr(_PolarsModel, name):
-            key = f"column_{len(fields)}"
-            while key in schema or key in fields:
-                key += "_"
-            default = Field(default, alias=name)
-        fields[key] = (annotation, default)
-    return create_model(model_name, __base__=_PolarsModel, **fields)
-
-
-# ------------------------- Resolution -------------------------
-
-
-def _iter_struct_fields(sf: pl.Struct):
-    """Yield (name, dtype) for struct fields, accepting tuple- or Field-based representations."""
-    for f in sf.fields:
-        if isinstance(f, tuple):  # e.g. ("x", pl.Int64)
-            yield f[0], f[1]
-        else:  # polars.Field-like
-            yield f.name, f.dtype
+def _struct_fields(dtype: pl.Struct, path: str) -> Dict[str, Any]:
+    fields: Dict[str, Any] = {}
+    for field in dtype.fields:
+        if isinstance(field, tuple) and len(field) == 2:
+            name, inner = field
+        elif isinstance(field, pl.Field):
+            name, inner = field.name, field.dtype
+        else:
+            raise InvalidSchemaError("Expected a Polars Field or (name, dtype) pair", path, field)
+        if not isinstance(name, str):
+            raise InvalidSchemaError("Struct field names must be strings", path, type(name))
+        if name in fields:
+            raise InvalidSchemaError("Duplicate struct field", field_path(path, name), inner)
+        fields[name] = inner
+    return fields
 
 
 def _decimal_annotation(precision: int, scale: int) -> Any:
@@ -187,44 +168,100 @@ def _decimal_annotation(precision: int, scale: int) -> Any:
     return Annotated[_Decimal, AfterValidator(validate)]
 
 
-def _resolve_dtype(
-    dtype: Any,
-    model_name: str,
-    model_cache: Dict[Any, Type[BaseModel]],
-    force_optional: bool,
-) -> Any:
-    if isinstance(dtype, pl.List):
-        inner = _resolve_dtype(dtype.inner, model_name, model_cache, force_optional)
-        return List[Optional[inner]] if force_optional else List[inner]
+class _ModelBuilder:
+    """Keep settings and the nested model cache local to one schema conversion."""
 
-    if isinstance(dtype, pl.Struct):
-        struct = dict(_iter_struct_fields(dtype))
-        key = tuple(struct.items())
-        if key not in model_cache:
-            model_cache[key] = _build_model(
-                f"{model_name}Struct", struct, model_cache, force_optional
+    def __init__(self, model_name: str, force_optional: bool, strict: bool):
+        self.model_name = model_name
+        self.force_optional = force_optional
+        self.strict = strict
+        self.cache: Dict[Any, Type[BaseModel]] = {}
+        self.config = get_settings()
+        self.decimal_type: Any = None
+
+    def build(
+        self, schema: Mapping[str, Any], path: Optional[str] = None, active: Tuple[int, ...] = ()
+    ) -> Type[BaseModel]:
+        fields: Dict[str, Tuple[Any, Any]] = {}
+        shape = []
+        for name, dtype in schema.items():
+            if not isinstance(name, str):
+                raise InvalidSchemaError("Column names must be strings", path, type(name))
+            column = field_path(path, name)
+            with conversion_context("Could not infer Pydantic field", column, dtype):
+                annotation = self.resolve(dtype, column, active)
+                shape.append((name, annotation))
+                default: Any = ...
+                if self.force_optional:
+                    annotation = Optional[annotation]
+                    default = None
+
+                # Reserve real column names before generating aliases.
+                key = name
+                if name.startswith("_") or hasattr(_PolarsModel, name):
+                    key = f"column_{len(fields)}"
+                    while key in schema or key in fields:
+                        key += "_"
+                    default = Field(default, alias=name)
+                fields[key] = (annotation, default)
+
+        if path is None:
+            return create_model(self.model_name, __base__=_PolarsModel, **fields)
+        # Cache only after validating every field. Raw dtypes can be cyclic or unhashable.
+        cache_key = tuple(shape)
+        if cache_key not in self.cache:
+            self.cache[cache_key] = create_model(
+                f"{self.model_name}Struct", __base__=_PolarsModel, **fields
             )
-        return model_cache[key]
+        return self.cache[cache_key]
 
-    base = dtype if isinstance(dtype, type) else type(dtype)
-    if base is pl.Duration:
-        return _dt.timedelta if get_settings().durations_as_timedelta else int
-    if base in (pl.Enum, pl.Categorical):
-        return str if get_settings().treat_enum_as_str else Any
-    if dtype is pl.Decimal:
-        # A bare dtype has no parameters, so use the current context's defaults.
-        config = get_settings()
-        return _decimal_annotation(config.decimal_precision, config.decimal_scale)
-    return _POLARS_TO_PYTHON.get(base, Any)
+    def resolve(self, dtype: Any, path: str, active: Tuple[int, ...]) -> Any:
+        if isinstance(dtype, (pl.List, pl.Struct)):
+            if id(dtype) in active:
+                raise InvalidSchemaError("Recursive Polars dtype", path, type(dtype))
+            active = active + (id(dtype),)
+            if isinstance(dtype, pl.List):
+                inner = self.resolve(dtype.inner, f"{path}[]", active)
+                return List[Optional[inner]] if self.force_optional else List[inner]
+            return self.build(_struct_fields(dtype, path), path, active)
+
+        base = dtype if isinstance(dtype, type) else type(dtype)
+        if base is pl.DataType or not issubclass(base, pl.DataType):
+            raise InvalidSchemaError("Expected a Polars dtype class or instance", path, dtype)
+        if base in (pl.List, pl.Struct):
+            raise InvalidSchemaError("List and Struct require an inner schema", path, dtype)
+        if base is pl.Duration:
+            return _dt.timedelta if self.config.durations_as_timedelta else int
+        if base in (pl.Enum, pl.Categorical):
+            return str if self.config.treat_enum_as_str else Any
+        if base is pl.Decimal and dtype is not pl.Decimal:
+            # Older Polars versions allow unspecified precision.
+            precision = 38 if dtype.precision is None else dtype.precision
+            validate_decimal(precision, dtype.scale, path, dtype)
+        if dtype is pl.Decimal:
+            validate_decimal(self.config.decimal_precision, self.config.decimal_scale, path, dtype)
+            # Reuse the same validator so identical struct shapes compare equal.
+            if self.decimal_type is None:
+                self.decimal_type = _decimal_annotation(
+                    self.config.decimal_precision, self.config.decimal_scale
+                )
+            return self.decimal_type
+        if base in _POLARS_TO_PYTHON:
+            return _POLARS_TO_PYTHON[base]
+        if self.strict:
+            raise UnsupportedTypeError(dtype, path)
+        return Any
 
 
 # ------------------------- Public API -------------------------
 
 
 def to_pydantic_model(
-    schema: Dict[str, pl.DataType],
+    schema: Mapping[str, Union[Type[pl.DataType], pl.DataType]],
     model_name: str = "PolarsModel",
     force_optional: bool = True,
+    *,
+    strict: bool = False,
 ) -> Type[BaseModel]:
     """
     Create a Pydantic model from a Polars schema dictionary.
@@ -236,7 +273,7 @@ def to_pydantic_model(
 
     Parameters
     ----------
-    schema : dict[str, pl.DataType]
+    schema : mapping
         Field name to Polars dtype mapping. Dtypes may be specified as either
         Polars dtype *classes* (e.g. `pl.Int64`) or dtype *instances*
         (e.g. `pl.Int64()`).
@@ -245,6 +282,9 @@ def to_pydantic_model(
     force_optional : bool, default=True
         If True, wraps all field types in `Optional[...]` to reflect Polars'
         nullable-by-default semantics. If False, all fields are required.
+    strict : bool, default=False
+        Raise UnsupportedTypeError for unmapped Polars dtypes instead of using Any.
+        Invalid schema entries raise InvalidSchemaError in either mode.
 
     Returns
     -------
@@ -273,4 +313,9 @@ def to_pydantic_model(
     >>> Model(id=1, name="Alice", tags=["x", "y"])
     UserModel(id=1, name='Alice', tags=['x', 'y'])
     """
-    return _build_model(model_name, schema, {}, force_optional)
+    if not isinstance(schema, Mapping):
+        raise InvalidSchemaError("Expected a mapping from column names to Polars dtypes")
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise InvalidSchemaError("Expected a non-empty model name")
+    with conversion_context("Could not create Pydantic model", None, None):
+        return _ModelBuilder(model_name, force_optional, strict).build(schema)

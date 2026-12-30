@@ -103,8 +103,7 @@ def test_dict_and_union_fallbacks():
     sch = to_polars_schema(Model)
     assert sch["dct"] == pl.Object()
     assert sch["union_ambig"] == pl.Object()
-    assert isinstance(sch["lst_union"], pl.List)
-    assert sch["lst_union"].inner == pl.Object()
+    assert sch["lst_union"] == pl.Object()
 
 
 def test_nested_struct_generation():
