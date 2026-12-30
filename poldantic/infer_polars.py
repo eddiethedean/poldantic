@@ -416,8 +416,9 @@ def to_polars_schema(model: Type[BaseModel], *, strict: bool = False) -> Dict[st
     ...     id: int
     ...     name: str
     ...     tags: Optional[List[str]]
-    >>> to_polars_schema(User)
-    {'id': pl.Int64, 'name': pl.String, 'tags': pl.List(pl.String)}
+    >>> expected = {"id": pl.Int64, "name": pl.Utf8, "tags": pl.List(pl.Utf8)}
+    >>> to_polars_schema(User) == expected
+    True
     """
     _check_model(model)
     with conversion_context("Could not inspect Pydantic model", None, model):

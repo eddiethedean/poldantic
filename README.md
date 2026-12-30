@@ -21,7 +21,7 @@ Poldantic bridges the world of **data validation** (Pydantic) and **blazing-fast
 - 🛠 **Sensible fallbacks** — ambiguous types like `Union[int, str]` map to `pl.Object()`
 - 🧪 **Thoroughly tested** — 90+ tests covering primitives, containers, structs, enums, and round-trip inference
 - 📦 **Minimal dependencies** — Pydantic v2+, Polars ≥ 0.20, Python 3.8+ — production‑ready
-- 🎯 **Type-safe** — full mypy coverage with strict type checking
+- 🎯 **Type-safe** — includes a `py.typed` marker and runs mypy in CI
 
 ---
 
