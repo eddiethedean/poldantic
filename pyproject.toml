@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "poldantic"
-version = "0.3.1"
+version = "0.3.2"
 description = "Convert Pydantic models to Polars schemas"
 authors = [{ name = "Odos Matthews", email = "odosmatthews@gmail.com" }]
 readme = "README.md"
@@ -95,7 +95,7 @@ ignore = [
 "tests/**/*.py" = ["F401", "F811"]
 
 [tool.mypy]
-python_version = "3.8"
+# Use the interpreter running mypy in each CI matrix job.
 warn_return_any = false
 warn_unused_configs = true
 disallow_untyped_defs = false

@@ -3,7 +3,7 @@ Pydantic ➜ Polars schema inference.
 
 - Handles Optional, Annotated, containers (list/set/tuple), nested models, enums.
 - Ambiguous unions (e.g., Union[int, str]) fall back to pl.Object (per project preference).
-- String is normalized to pl.String.
+- pl.Utf8 is also available as pl.String on newer Polars releases.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ except ImportError:
 
 import polars as pl
 from pydantic import BaseModel
+
+from ._model import column_name
 
 # UnionType is only available in Python 3.10+
 if sys.version_info >= (3, 10):
@@ -137,14 +139,13 @@ def _decimal_dtype() -> pl.DataType:
 _PRIMITIVE_POLARS_TYPES: Dict[Type[Any], pl.DataType] = {
     int: pl.Int64,
     float: pl.Float64,
-    str: pl.String,
+    str: pl.Utf8,
     bool: pl.Boolean,
     bytes: pl.Binary,
     _dt.date: pl.Date,
     _dt.datetime: pl.Datetime,
     _dt.time: pl.Time,
     _dt.timedelta: pl.Duration,
-    Decimal: _decimal_dtype(),
 }
 
 # UUID type (if available)
@@ -159,7 +160,7 @@ except Exception:
 
 def _get_uuid_dtype() -> pl.DataType:
     """Get UUID dtype based on current settings."""
-    return pl.String if get_settings().uuid_as_string else pl.Object()
+    return pl.Utf8 if get_settings().uuid_as_string else pl.Object()
 
 
 # ------------------------- Helpers -------------------------
@@ -188,14 +189,14 @@ def _enum_dtype(et: type[enum.Enum]) -> pl.DataType:
     # Prefer pl.Enum for string-valued enums when available and enabled.
     s = get_settings()
     if not s.use_pl_enum_for_string_enums or not hasattr(pl, "Enum"):
-        return pl.String
+        return pl.Utf8
     values = [e.value for e in et]
     if all(isinstance(v, str) for v in values):
         try:
             return pl.Enum(values)  # type: ignore[attr-defined]
         except Exception:
             pass
-    return pl.String
+    return pl.Utf8
 
 
 # ------------------------- Inference -------------------------
@@ -207,8 +208,11 @@ def infer_polars_dtype(field_type: Any) -> pl.DataType:
     """
     field_type = _strip_annotated(field_type)
     field_type, _ = _optional_inner(field_type)
+    field_type = _strip_annotated(field_type)
 
-    # UUID type (dynamic based on settings)
+    # Read context-local settings at inference time.
+    if field_type is Decimal:
+        return _decimal_dtype()
     if _UUID_TYPE is not None and field_type is _UUID_TYPE:
         return _get_uuid_dtype()
 
@@ -260,11 +264,7 @@ def infer_polars_schema(model: Type[BaseModel]) -> pl.Struct:
     """
     Build a pl.Struct dtype for a (nested) Pydantic model.
     """
-    # Pydantic v2 API: model.model_fields
-    fields: List[pl.Field] = []
-    for name, fld in model.model_fields.items():
-        fields.append(pl.Field(name, infer_polars_dtype(fld.annotation)))
-    return pl.Struct(fields)
+    return pl.Struct([pl.Field(name, dtype) for name, dtype in to_polars_schema(model).items()])
 
 
 def to_polars_schema(model: Type[BaseModel]) -> Dict[str, pl.DataType]:
@@ -307,4 +307,7 @@ def to_polars_schema(model: Type[BaseModel]) -> Dict[str, pl.DataType]:
     >>> to_polars_schema(User)
     {'id': pl.Int64, 'name': pl.String, 'tags': pl.List(pl.String)}
     """
-    return {name: infer_polars_dtype(fld.annotation) for name, fld in model.model_fields.items()}
+    return {
+        column_name(model, name): infer_polars_dtype(fld.annotation)
+        for name, fld in model.model_fields.items()
+    }

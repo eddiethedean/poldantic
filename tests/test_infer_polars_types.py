@@ -16,7 +16,7 @@ class Color(enum.Enum):
 
 # --- Optional primitives using Union ---
 def test_str_or_none():
-    assert infer_polars_dtype(Union[str, None]) == pl.String
+    assert infer_polars_dtype(Union[str, None]) == pl.Utf8
 
 
 def test_int_or_none():
@@ -58,7 +58,7 @@ def test_list_of_int():
 def test_tuple_of_str_as_list():
     dtype = infer_polars_dtype(Tuple[str])
     assert isinstance(dtype, pl.List)
-    assert dtype.inner == pl.String
+    assert dtype.inner == pl.Utf8
 
 
 def test_set_of_float():
@@ -101,7 +101,7 @@ def test_nested_schema():
     schema = to_polars_schema(Customer)
     assert isinstance(schema["address"], pl.Struct)
     assert schema["address"].fields == [
-        pl.Field("street", pl.String),
+        pl.Field("street", pl.Utf8),
         pl.Field("zip", pl.Int64),
     ]
 

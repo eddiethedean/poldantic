@@ -110,8 +110,8 @@ import polars as pl
 from poldantic.infer_pydantic import to_pydantic_model
 
 schema = {
-    "name": pl.String,
-    "tags": pl.List(pl.String())
+    "name": pl.Utf8,
+    "tags": pl.List(pl.Utf8())
 }
 
 Model = to_pydantic_model(schema)  # fields are Optional[...] by default
@@ -124,6 +124,12 @@ print(Model(name="Alice", tags=["x", "y"]))
 > ```python
 > StrictModel = to_pydantic_model(schema, "StrictModel", force_optional=False)
 > ```
+
+Generated models accept the original Polars column names, including names like
+`_id` and `model_dump`. Poldantic uses field aliases for names that conflict
+with Pydantic. Both `model_dump()` and `model_dump_json()` preserve the original
+names by default, including inside structs. Pass `by_alias=False` to see the
+internal field names.
 
 ---
 
@@ -208,10 +214,18 @@ from poldantic.infer_pydantic import settings
 # Map pl.Duration → datetime.timedelta (True) or int (False)
 settings.durations_as_timedelta = True
 
-# Default Decimal instance for reverse mapping (precision/scale)
+# Validation limits for a bare pl.Decimal in a schema
 settings.decimal_precision = 38
 settings.decimal_scale = 18
+
+# Map Enum and Categorical to str. Set to False to accept Any.
+settings.treat_enum_as_str = True
 ```
+
+Forward inference reads decimal precision and scale each time you call
+`to_polars_schema()`. In reverse, a bare `pl.Decimal` uses the current limits
+when the model is created. A parameterized dtype such as `pl.Decimal(10, 2)`
+maps to Python `Decimal` without applying the default limits.
 
 > **Thread Safety:** Settings use `contextvars` for safe concurrent access. Each context (thread/async task) can have its own settings without interference.
 
@@ -266,7 +280,7 @@ except SchemaConversionError as e:
 ## 🧭 Design Notes
 
 - **Nullability**: From-Polars conversion wraps all fields in `Optional[...]` by default; disable with `force_optional=False`.
-- **Utf8 vs String**: Normalized to `pl.String` for forward compatibility.
+- **Utf8 vs String**: Poldantic uses `pl.Utf8`, the same type as `pl.String` on releases that provide both names.
 - **Structs**: Works with tuple fields `("name", dtype)` and `polars.Field` objects.
 - **Classes vs Instances**: Accepts both `pl.Int64` and `pl.Int64()` in schema dicts.
 

@@ -12,7 +12,7 @@ from poldantic.infer_pydantic import to_pydantic_model
 def test_accepts_dtype_classes_and_instances():
     schema = {
         "id": pl.Int64,  # class
-        "name": pl.String(),  # instance
+        "name": pl.Utf8(),  # instance
         "vals": pl.List(pl.Int32),  # mixed inner class
     }
     Model = to_pydantic_model(schema, "T1")
@@ -24,7 +24,7 @@ def test_primitive_roundtrip_targets_python_types():
     schema = {
         "i": pl.Int64,
         "f": pl.Float64(),
-        "s": pl.String,
+        "s": pl.Utf8,
         "b": pl.Boolean(),
         "bin": pl.Binary,
         "d": pl.Date,
