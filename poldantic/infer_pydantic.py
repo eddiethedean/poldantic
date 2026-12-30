@@ -16,7 +16,8 @@ from decimal import Decimal as _Decimal
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 import polars as pl
-from pydantic import BaseModel, Field, condecimal, create_model
+from pydantic import AfterValidator, BaseModel, Field, create_model
+from typing_extensions import Annotated
 
 from ._model import _PolarsModel
 
@@ -167,6 +168,25 @@ def _iter_struct_fields(sf: pl.Struct):
             yield f.name, f.dtype
 
 
+def _decimal_annotation(precision: int, scale: int) -> Any:
+    def validate(value: _Decimal) -> _Decimal:
+        # Decimal.normalize() rounds to the active context, which may have fewer
+        # significant digits than the column. Inspect the exact coefficient.
+        _, digits, exponent = value.as_tuple()
+        if not isinstance(exponent, int):
+            raise ValueError("Expected a finite decimal")
+        if value.is_zero():
+            return value
+        if len(digits) + exponent > precision - scale:
+            raise ValueError(f"Expected at most {precision - scale} integer digits")
+        excess = -exponent - scale
+        if excess > 0 and any(digits[-excess:]):
+            raise ValueError(f"Expected at most {scale} decimal places")
+        return value
+
+    return Annotated[_Decimal, AfterValidator(validate)]
+
+
 def _resolve_dtype(
     dtype: Any,
     model_name: str,
@@ -175,7 +195,7 @@ def _resolve_dtype(
 ) -> Any:
     if isinstance(dtype, pl.List):
         inner = _resolve_dtype(dtype.inner, model_name, model_cache, force_optional)
-        return List[inner]
+        return List[Optional[inner]] if force_optional else List[inner]
 
     if isinstance(dtype, pl.Struct):
         struct = dict(_iter_struct_fields(dtype))
@@ -194,7 +214,7 @@ def _resolve_dtype(
     if dtype is pl.Decimal:
         # A bare dtype has no parameters, so use the current context's defaults.
         config = get_settings()
-        return condecimal(max_digits=config.decimal_precision, decimal_places=config.decimal_scale)
+        return _decimal_annotation(config.decimal_precision, config.decimal_scale)
     return _POLARS_TO_PYTHON.get(base, Any)
 
 
@@ -233,7 +253,7 @@ def to_pydantic_model(
 
     Notes
     -----
-    - `pl.List(inner)` maps to `list[inner_type]`.
+    - List elements are nullable when `force_optional=True`, including nested lists.
     - `pl.Struct([...])` maps to a nested Pydantic model.
     - Columns that conflict with Pydantic use aliases. Dumps use the original
       column names by default, including inside structs.
