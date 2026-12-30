@@ -2,6 +2,7 @@ LICENSE
 README.md
 pyproject.toml
 poldantic/__init__.py
+poldantic/_decimal.py
 poldantic/_model.py
 poldantic/exceptions.py
 poldantic/infer_polars.py

@@ -19,6 +19,7 @@ import polars as pl
 from pydantic import AfterValidator, BaseModel, Field, create_model
 from typing_extensions import Annotated
 
+from ._decimal import validate_decimal
 from ._model import _PolarsModel
 from .exceptions import InvalidSchemaError, UnsupportedTypeError, conversion_context, field_path
 
@@ -233,7 +234,12 @@ class _ModelBuilder:
             return _dt.timedelta if self.config.durations_as_timedelta else int
         if base in (pl.Enum, pl.Categorical):
             return str if self.config.treat_enum_as_str else Any
+        if base is pl.Decimal and dtype is not pl.Decimal:
+            # Older Polars versions allow unspecified precision.
+            precision = 38 if dtype.precision is None else dtype.precision
+            validate_decimal(precision, dtype.scale, path, dtype)
         if dtype is pl.Decimal:
+            validate_decimal(self.config.decimal_precision, self.config.decimal_scale, path, dtype)
             # Reuse the same validator so identical struct shapes compare equal.
             if self.decimal_type is None:
                 self.decimal_type = _decimal_annotation(

@@ -1,3 +1,4 @@
+import sys
 from decimal import Decimal
 from typing import Any, Dict, Generic, List, Optional, Set, Tuple, TypeVar, Union
 
@@ -229,3 +230,90 @@ def test_backend_failures_preserve_nested_context_and_cause(monkeypatch):
         to_pydantic_model({"price": pl.Struct([pl.Field("value", pl.Int64)])})
     assert error.value.__cause__ is failure
     assert error.value.field_name == "price"
+
+
+def test_unconstrained_model_preserves_serialized_subclass():
+    from pydantic import SerializeAsAny
+
+    class Customer(BaseModel):
+        name: str
+
+    class Envelope(BaseModel):
+        payload: SerializeAsAny[BaseModel]
+
+    row = Envelope(payload=Customer(name="Ada")).model_dump()
+    schema = to_polars_schema(Envelope)
+    assert schema["payload"] == pl.Object
+    assert pl.DataFrame({"payload": [row["payload"]]}, schema=schema).to_dicts() == [row]
+    with pytest.raises(UnsupportedTypeError) as error:
+        to_polars_schema(Envelope, strict=True)
+    assert error.value.field_name == "payload"
+    assert error.value.field_type is BaseModel
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Built-in generics require Python 3.9")
+def test_rebuilt_builtin_generics_resolve_before_cycle_detection():
+    class Parent(BaseModel):
+        children: list["Child"]
+
+    class Child(BaseModel):
+        parent: Optional[Parent]
+
+    Parent.model_rebuild()
+    for strict in (False, True):
+        with pytest.raises(RecursiveModelError) as error:
+            to_polars_schema(Parent, strict=strict)
+        assert error.value.field_name == "children[].parent"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Built-in generics require Python 3.9")
+def test_builtin_generics_report_missing_types_and_support_rebuilding():
+    class Order(BaseModel):
+        items: list["LineItem"]
+
+    for strict in (False, True):
+        with pytest.raises(InvalidSchemaError, match="model_rebuild") as error:
+            to_polars_schema(Order, strict=strict)
+        assert error.value.field_name == "items"
+
+    class LineItem(BaseModel):
+        quantity: int
+
+    Order.model_rebuild()
+    assert to_polars_schema(Order, strict=True)["items"] == pl.List(
+        pl.Struct([pl.Field("quantity", pl.Int64)])
+    )
+
+
+@pytest.mark.parametrize("precision,scale", [(0, 0), (39, 2), (2, -1), (10, 18)])
+def test_invalid_decimal_limits_fail_in_both_directions(precision, scale):
+    from contextvars import copy_context
+
+    from poldantic import infer_polars
+
+    class Invoice(BaseModel):
+        amounts: List[Decimal]
+
+    def check():
+        for module in (infer_polars, infer_pydantic):
+            module.set_settings(module.Settings(decimal_precision=precision, decimal_scale=scale))
+        with pytest.raises(InvalidSchemaError) as forward:
+            to_polars_schema(Invoice)
+        assert forward.value.field_name == "amounts[]"
+        with pytest.raises(InvalidSchemaError) as reverse:
+            to_pydantic_model({"amounts": pl.List(pl.Decimal)}, strict=True)
+        assert reverse.value.field_name == "amounts[]"
+        assert to_pydantic_model({"value": pl.Decimal(10, 2)})(value="1.25").value == Decimal(
+            "1.25"
+        )
+
+    copy_context().run(check)
+    with pytest.raises(InvalidSchemaError) as explicit:
+        to_pydantic_model({"amount": pl.Decimal(precision, scale)})
+    assert explicit.value.field_name == "amount"
+
+
+@pytest.mark.parametrize("precision,scale", [(1, 0), (1, 1), (38, 38)])
+def test_decimal_schema_boundaries(precision, scale):
+    model = to_pydantic_model({"amount": pl.Decimal(precision, scale)}, strict=True)
+    assert model(amount="0").amount == Decimal(0)

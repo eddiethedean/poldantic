@@ -256,7 +256,9 @@ Forward inference reads decimal precision and scale each time you call
 when the model is created. Validation checks the exact digits regardless of
 Python's decimal context and ignores insignificant trailing zeros.
 A parameterized dtype such as `pl.Decimal(10, 2)`
-maps to Python `Decimal` without applying the default limits.
+maps to Python `Decimal` without applying the default limits. Both converters
+reject invalid decimal schemas with `InvalidSchemaError`. Precision must be
+between 1 and 38, and scale must be between zero and precision.
 
 For exact decimal input in JSON, send decimal values as strings, for example
 `{"amount": "123.45"}`. Pydantic can round unquoted JSON numbers before
@@ -270,7 +272,11 @@ Poldantic checks their precision and scale.
 
 Polars cannot store an `Object` inside a list or struct. If a nested field needs
 an `Object` fallback, Poldantic uses `pl.Object` for the entire top-level column.
-Other columns keep their inferred types. When a list mixes Python types, pass
+Other columns keep their inferred types. An unconstrained `BaseModel` field
+also falls back to `Object` because its subclasses can have different fields.
+Use a concrete model to infer a struct.
+
+When a list mixes Python types, pass
 columns to Polars so it preserves the values without first inferring a common
 element type from the rows.
 

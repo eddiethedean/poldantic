@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Invalid schemas raise `InvalidSchemaError`, now a subclass of `SchemaConversionError`. Conversion failures retain their original cause.
 - A nested `Object` fallback now promotes the affected top-level column to `pl.Object` because Polars cannot materialize nested objects.
 
+### Fixed
+- Polymorphic `BaseModel` fields preserve subclass data instead of producing empty structs.
+- Rebuilt forward references in built-in containers participate in cycle detection on Pydantic 2.0.
+- Both converters reject invalid decimal precision and scale before constructing a schema or model.
+
 ## [0.3.2] - 2026-12-30
 
 ### Fixed

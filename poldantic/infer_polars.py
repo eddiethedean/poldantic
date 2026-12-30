@@ -15,7 +15,18 @@ import types as _types  # for the `|` style unions in 3.10+
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Any, Dict, ForwardRef, Optional, Tuple, Type, Union, get_args, get_origin
+from typing import (
+    Any,
+    Dict,
+    ForwardRef,
+    Literal,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+    get_args,
+    get_origin,
+)
 from uuid import UUID
 
 try:
@@ -25,8 +36,9 @@ except ImportError:
 
 import polars as pl
 from pydantic import BaseModel
-from typing_extensions import Self
+from typing_extensions import Self, get_type_hints
 
+from ._decimal import validate_decimal
 from ._model import column_name
 from .exceptions import (
     InvalidSchemaError,
@@ -203,6 +215,19 @@ def _check_model(model: Type[BaseModel]) -> None:
         raise InvalidSchemaError("Expected a Pydantic BaseModel subclass")
 
 
+def _has_reference(tp: Any) -> bool:
+    if isinstance(tp, ForwardRef):
+        return getattr(tp, "__forward_value__", None) is None
+    if isinstance(tp, str):
+        return True
+    origin = get_origin(tp)
+    if origin is Literal:
+        return False
+    if origin is Annotated:
+        return _has_reference(get_args(tp)[0])
+    return any(_has_reference(arg) for arg in get_args(tp))
+
+
 def _model_fields(
     model: Type[BaseModel], path: Optional[str], stack: _ModelStack, strict: bool
 ) -> Dict[str, _DType]:
@@ -213,9 +238,27 @@ def _model_fields(
         raise RecursiveModelError(f"Recursive model detected: {chain}", path, model)
     stack = stack + (model,)
     fields = {}
+    hints = None
     for key, field in model.model_fields.items():
         name = column_name(model, key)
-        fields[name] = _infer_dtype(field.annotation, field_path(path, name), stack, strict)
+        column = field_path(path, name)
+        annotation = field.annotation
+        if _has_reference(annotation):
+            # Early Pydantic 2 releases can leave strings in built-in generics
+            # even after a successful rebuild. Resolve in the defining namespace.
+            if not model.__pydantic_complete__:
+                raise InvalidSchemaError(
+                    "Unresolved annotation. Call model_rebuild() first", column, annotation
+                )
+            if hints is None:
+                try:
+                    hints = get_type_hints(model, localns=model.__pydantic_parent_namespace__)
+                except (NameError, TypeError) as exc:
+                    raise InvalidSchemaError(
+                        "Could not resolve annotation after model_rebuild()", column, annotation
+                    ) from exc
+            annotation = hints.get(key, annotation)
+        fields[name] = _infer_dtype(annotation, column, stack, strict)
     return fields
 
 
@@ -228,6 +271,8 @@ def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, stric
         if isinstance(tp, _RECURSIVE_REFS):
             chain = " -> ".join(cls.__name__ for cls in stack)
             raise RecursiveModelError(f"Recursive generic model detected in {chain}", path, tp)
+        if isinstance(tp, str):
+            raise InvalidSchemaError("Unresolved string annotation", path, tp)
         if isinstance(tp, ForwardRef):
             # Pydantic 2.0 may retain an evaluated ForwardRef after model_rebuild().
             resolved = getattr(tp, "__forward_value__", None)
@@ -239,6 +284,7 @@ def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, stric
 
         if tp is Decimal:
             config = get_settings()
+            validate_decimal(config.decimal_precision, config.decimal_scale, path, tp)
             return pl.Decimal(config.decimal_precision, config.decimal_scale)
         if tp is UUID:
             return pl.Utf8 if get_settings().uuid_as_string else pl.Object
@@ -247,7 +293,7 @@ def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, stric
                 return _PRIMITIVE_POLARS_TYPES[tp]
             if issubclass(tp, enum.Enum):
                 return _enum_dtype(tp)
-            if issubclass(tp, BaseModel):
+            if tp is not BaseModel and issubclass(tp, BaseModel):
                 fields = _model_fields(tp, path, stack, strict)
                 # Polars supports Object columns but not Object inside a container.
                 if any(dtype is pl.Object for dtype in fields.values()):
