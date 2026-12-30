@@ -19,24 +19,18 @@ from typing import (
     Any,
     Dict,
     ForwardRef,
+    List,
     Literal,
     Optional,
     Tuple,
     Type,
     Union,
-    get_args,
-    get_origin,
 )
 from uuid import UUID
 
-try:
-    from typing import Annotated  # Python 3.9+
-except ImportError:
-    from typing_extensions import Annotated  # Python 3.8
-
 import polars as pl
-from pydantic import BaseModel
-from typing_extensions import Self, get_type_hints
+from pydantic import BaseModel, SerializeAsAny
+from typing_extensions import Annotated, Self, get_args, get_origin
 
 from ._decimal import validate_decimal
 from ._model import column_name
@@ -174,13 +168,6 @@ _PRIMITIVE_POLARS_TYPES: Dict[Type[Any], _DType] = {
 # ------------------------- Helpers -------------------------
 
 
-def _strip_annotated(tp: Any) -> Any:
-    if get_origin(tp) is Annotated:
-        args = get_args(tp)
-        return args[0] if args else tp
-    return tp
-
-
 def _optional_inner(tp: Any) -> Tuple[Any, bool]:
     """If Optional[T], return (T, True); else (tp, False)."""
     origin = get_origin(tp)
@@ -228,6 +215,66 @@ def _has_reference(tp: Any) -> bool:
     return any(_has_reference(arg) for arg in get_args(tp))
 
 
+_CORE_TYPES = {
+    **{tp.__name__: tp for tp in _PRIMITIVE_POLARS_TYPES},
+    "decimal": Decimal,
+    "uuid": UUID,
+}
+
+
+def _compiled_field_type(owner: Type[BaseModel], key: str, path: str, depth: int) -> Any:
+    """Follow the field's exact core schema when Python retains quoted arguments."""
+    definitions: Dict[str, Any] = {}
+
+    def unwrap(node: Any) -> Any:
+        while node:
+            kind = node.get("type")
+            if kind == "definitions":
+                definitions.update((item["ref"], item) for item in node["definitions"])
+                node = node["schema"]
+            elif kind == "definition-ref":
+                node = definitions.get(node["schema_ref"])
+            elif kind in (
+                "default",
+                "nullable",
+                "function-before",
+                "function-after",
+                "function-wrap",
+            ):
+                node = node["schema"]
+            else:
+                return node
+        raise InvalidSchemaError("Unresolved field reference", path)
+
+    def resolve(node: Any) -> Any:
+        node = unwrap(node)
+        kind = node["type"]
+        if kind in ("model", "enum"):
+            return node["cls"]
+        if kind in ("list", "set", "tuple-variable"):
+            inner = resolve(node["items_schema"])
+            return List[inner]
+        if kind in ("tuple", "tuple-positional"):
+            items = [resolve(item) for item in node["items_schema"]]
+            if items and all(item == items[0] for item in items):
+                inner = items[0]
+                return List[inner]
+            return Any
+        return _CORE_TYPES.get(kind, Any)
+
+    model = unwrap(owner.__pydantic_core_schema__)
+    fields = unwrap(model["schema"]).get("fields", {})
+    if key not in fields:
+        raise InvalidSchemaError("Missing compiled field", path)
+    node = unwrap(fields[key]["schema"])
+    for _ in range(depth):
+        items = node.get("items_schema")
+        if not items:
+            raise InvalidSchemaError("Unresolved container element", path)
+        node = unwrap(items[0] if isinstance(items, list) else items)
+    return resolve(node)
+
+
 def _model_fields(
     model: Type[BaseModel], path: Optional[str], stack: _ModelStack, strict: bool
 ) -> Dict[str, _DType]:
@@ -238,72 +285,50 @@ def _model_fields(
         raise RecursiveModelError(f"Recursive model detected: {chain}", path, model)
     stack = stack + (model,)
     fields = {}
-    hints = None
     for key, field in model.model_fields.items():
         name = column_name(model, key)
         column = field_path(path, name)
-        annotation = field.annotation
-        if _has_reference(annotation):
-            # Early Pydantic 2 releases can leave strings in built-in generics
-            # even after a successful rebuild. Resolve in the defining namespace.
-            if not model.__pydantic_complete__:
-                raise InvalidSchemaError(
-                    "Unresolved annotation. Call model_rebuild() first", column, annotation
-                )
-            if hints is None:
-                try:
-                    hints = get_type_hints(model, localns=model.__pydantic_parent_namespace__)
-                except (NameError, TypeError) as exc:
-                    raise InvalidSchemaError(
-                        "Could not resolve annotation after model_rebuild()", column, annotation
-                    ) from exc
-            annotation = hints.get(key, annotation)
-        fields[name] = _infer_dtype(annotation, column, stack, strict)
+        annotation = field.rebuild_annotation()
+        if not model.__pydantic_complete__ and _has_reference(annotation):
+            raise InvalidSchemaError(
+                "Unresolved annotation. Call model_rebuild() first", column, annotation
+            )
+        fields[name] = _infer_dtype(annotation, column, stack, strict, key)
     return fields
 
 
-def _compiled_model_ref(owner: Type[BaseModel], name: str) -> Optional[Type[BaseModel]]:
-    """Recover a local class when Python 3.9/3.10 keeps a string in list["Child"]."""
-    pending = [owner.__pydantic_core_schema__]
-    seen = set()
-    matches = set()
-    while pending:
-        node = pending.pop()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
-        if isinstance(node, dict):
-            cls = node.get("cls")
-            if node.get("type") == "model" and isinstance(cls, type) and cls.__name__ == name:
-                matches.add(cls)
-            pending.extend(node.values())
-        elif isinstance(node, (tuple, list)):
-            pending.extend(node)
-    # Two different nested classes may share a name. Never guess between them.
-    return matches.pop() if len(matches) == 1 else None
-
-
-def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, strict: bool) -> _DType:
+def _infer_dtype(
+    annotation: Any,
+    path: Optional[str],
+    stack: _ModelStack,
+    strict: bool,
+    field_key: Optional[str] = None,
+    depth: int = 0,
+) -> _DType:
     with conversion_context("Could not infer Polars dtype", path, annotation):
-        tp, _ = _optional_inner(_strip_annotated(annotation))
-        tp = _strip_annotated(tp)
+        tp = annotation
+        while True:
+            if get_origin(tp) is Annotated:
+                tp, *metadata = get_args(tp)
+                if any(type(item) is SerializeAsAny for item in metadata):
+                    if strict:
+                        raise UnsupportedTypeError(tp, path)
+                    return pl.Object
+                continue
+            tp, optional = _optional_inner(tp)
+            if not optional:
+                break
         if tp is Self and stack:
             tp = stack[-1]
         if isinstance(tp, _RECURSIVE_REFS):
             chain = " -> ".join(cls.__name__ for cls in stack)
             raise RecursiveModelError(f"Recursive generic model detected in {chain}", path, tp)
-        if isinstance(tp, str):
-            target = _compiled_model_ref(stack[-1], tp) if stack else None
-            if target is None:
-                raise InvalidSchemaError("Unresolved string annotation", path, tp)
-            tp = target
-        if isinstance(tp, ForwardRef):
-            # Pydantic 2.0 may retain an evaluated ForwardRef after model_rebuild().
-            resolved = getattr(tp, "__forward_value__", None)
-            if resolved is None:
+        if isinstance(tp, (str, ForwardRef)):
+            if field_key is None or not stack[-1].__pydantic_complete__:
                 raise InvalidSchemaError(
                     "Unresolved annotation. Call model_rebuild() first", path, tp
                 )
+            resolved = _compiled_field_type(stack[-1], field_key, path or field_key, depth)
             return _infer_dtype(resolved, path, stack, strict)
 
         if tp is Decimal:
@@ -330,7 +355,9 @@ def _infer_dtype(annotation: Any, path: Optional[str], stack: _ModelStack, stric
             and args
             and ((len(args) == 2 and args[1] is Ellipsis) or all(arg == args[0] for arg in args))
         ):
-            inner = _infer_dtype(args[0] if args else Any, f"{path or ''}[]", stack, strict)
+            inner = _infer_dtype(
+                args[0] if args else Any, f"{path or ''}[]", stack, strict, field_key, depth + 1
+            )
             return pl.Object if inner is pl.Object else pl.List(inner)
 
         if strict:

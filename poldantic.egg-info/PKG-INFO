@@ -274,7 +274,9 @@ Polars cannot store an `Object` inside a list or struct. If a nested field needs
 an `Object` fallback, Poldantic uses `pl.Object` for the entire top-level column.
 Other columns keep their inferred types. An unconstrained `BaseModel` field
 also falls back to `Object` because its subclasses can have different fields.
-Use a concrete model to infer a struct.
+The same applies to `SerializeAsAny[Person]` because Pydantic can include extra
+fields from subclasses. Use a concrete model without `SerializeAsAny` to infer
+a fixed struct.
 
 When a list mixes Python types, pass
 columns to Polars so it preserves the values without first inferring a common

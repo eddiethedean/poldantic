@@ -317,3 +317,72 @@ def test_invalid_decimal_limits_fail_in_both_directions(precision, scale):
 def test_decimal_schema_boundaries(precision, scale):
     model = to_pydantic_model({"amount": pl.Decimal(precision, scale)}, strict=True)
     assert model(amount="0").amount == Decimal(0)
+
+
+def test_serialize_as_any_preserves_concrete_subclass_fields():
+    from pydantic import SerializeAsAny
+
+    class Person(BaseModel):
+        name: str
+
+    class Employee(Person):
+        department: str
+
+    class Envelope(BaseModel):
+        person: SerializeAsAny[Person]
+        team: List[SerializeAsAny[Person]]
+        manager: Person
+
+    employee = Employee(name="Ada", department="Sales")
+    row = Envelope(person=employee, team=[employee], manager=employee).model_dump()
+    schema = to_polars_schema(Envelope)
+    assert schema["person"] == schema["team"] == pl.Object
+    assert isinstance(schema["manager"], pl.Struct)
+    frame = pl.DataFrame({k: [v] for k, v in row.items()}, schema=schema)
+    assert frame.to_dicts()[0]["person"]["department"] == "Sales"
+    assert frame.to_dicts()[0]["team"][0]["department"] == "Sales"
+    with pytest.raises(UnsupportedTypeError) as error:
+        to_polars_schema(Envelope, strict=True)
+    assert error.value.field_name == "person"
+    assert error.value.field_type is Person
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Built-in generics require Python 3.9")
+def test_compiled_references_follow_field_identity_not_class_name():
+    class Legacy:
+        class User(BaseModel):
+            id: int
+
+    class Customer(BaseModel):
+        name: str
+
+    User = Customer
+
+    class Batch(BaseModel):
+        people: list["User"]
+        owner: Legacy.User
+        customers: Optional[list[list["User"]]]
+
+    row = Batch(people=[{"name": "Ada"}], owner={"id": 1}, customers=[[{"name": "Lin"}]])
+    schema = to_polars_schema(Batch, strict=True)
+    assert schema["people"].inner == pl.Struct([pl.Field("name", pl.Utf8)])
+    assert schema["customers"].inner == schema["people"]
+    assert schema["owner"] == pl.Struct([pl.Field("id", pl.Int64)])
+    data = row.model_dump()
+    frame = pl.DataFrame({k: [v] for k, v in data.items()}, schema=schema)
+    assert frame.to_dicts() == [data]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Built-in generics require Python 3.9")
+def test_quoted_primitives_and_qualified_model_references():
+    class Models:
+        class User(BaseModel):
+            name: str
+
+    class Values(BaseModel):
+        numbers: list["int"]
+        users: list["Models.User"]
+
+    schema = to_polars_schema(Values, strict=True)
+    assert schema["numbers"] == pl.List(pl.Int64)
+    assert schema["users"] == pl.List(pl.Struct([pl.Field("name", pl.Utf8)]))
